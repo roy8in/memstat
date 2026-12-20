@@ -4,9 +4,9 @@ import ctypes
 import ctypes.util
 import os
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import psutil
@@ -26,11 +26,12 @@ class ProcessRecord:
     rss: int
     created: float
     bundle_path: str = ""
+    footprint: int | None = None
 
 
 @dataclass
 class ProcessGroup:
-    """A bundle of processes, with summed RSS (not unique RAM usage)."""
+    """A bundle of processes with attributed physical footprints."""
 
     key: str
     name: str
@@ -39,31 +40,46 @@ class ProcessGroup:
     rss: int = 0
     app_pid: int = 0
 
+    @property
+    def footprint(self):
+        return sum(r.footprint or 0 for r in self.records)
+
+    @property
+    def missing_footprints(self):
+        return sum(r.footprint is None for r in self.records)
+
 
 @dataclass(frozen=True)
 class MemorySnapshot:
     total: int
-    used: int
-    available: int
-    wired: int
+    used: int | None
+    available: int | None
+    wired: int | None
     swap_used: int
     pressure: str
+    app_memory: int | None = None
+    compressed: int | None = None
+    cached: int | None = None
 
     @property
     def used_percent(self):
         """Match the displayed 'In use' and 'Total' numbers exactly."""
-        if not self.total:
-            return 0.0
+        if not self.total or self.used is None:
+            return None
         return 100.0 * self.used / self.total
 
 
 def format_gib(value):
     """Format byte counts with accurate binary-unit labeling."""
+    if value is None:
+        return "—"
     return f"{value / BYTES_PER_GIB:.1f} GiB"
 
 
 def format_process_memory(value):
     """Use MiB for smaller processes and GiB for large ones."""
+    if value is None:
+        return "—"
     if value >= BYTES_PER_GIB:
         return f"{value / BYTES_PER_GIB:.1f} GiB"
     return f"{value / BYTES_PER_MIB:.0f} MiB"
@@ -79,31 +95,164 @@ def bundle_from_executable(path):
     return path[:match.end(2)]
 
 
-def parse_compressor_bytes(output):
-    """Parse resident compressor storage, not pre-compression page count."""
-    page = re.search(r"page size of\s+(\d+)\s+bytes", output)
-    occupied = re.search(
-        r"Pages occupied by compressor:\s*([\d,]+)\.?", output
+class VMStatistics64(ctypes.Structure):
+    """Layout of vm_statistics64 from mach/vm_statistics.h."""
+
+    _fields_ = (
+        [(name, ctypes.c_uint32) for name in (
+            "free_count", "active_count", "inactive_count", "wire_count",
+        )]
+        + [(name, ctypes.c_uint64) for name in (
+            "zero_fill_count", "reactivations", "pageins", "pageouts",
+            "faults", "cow_faults", "lookups", "hits", "purges",
+        )]
+        + [(name, ctypes.c_uint32) for name in (
+            "purgeable_count", "speculative_count",
+        )]
+        + [(name, ctypes.c_uint64) for name in (
+            "decompressions", "compressions", "swapins", "swapouts",
+        )]
+        + [(name, ctypes.c_uint32) for name in (
+            "compressor_page_count", "throttled_count",
+            "external_page_count", "internal_page_count",
+        )]
+        + [(name, ctypes.c_uint64) for name in (
+            "total_uncompressed_pages_in_compressor", "swapped_count",
+        )]
     )
-    if not page or not occupied:
-        return None
-    return int(page.group(1)) * int(occupied.group(1).replace(",", ""))
 
 
-def get_compressor_bytes():
-    """Return None instead of wrongly reporting zero on vm_stat failure."""
+@lru_cache(maxsize=1)
+def _mach_host_api():
+    """Bind the native VM statistics API and retain one host port."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.mach_host_self.argtypes = []
+    lib.mach_host_self.restype = ctypes.c_uint32
+    query = lib.host_statistics64
+    query.argtypes = [
+        ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    query.restype = ctypes.c_int
+    return query, lib.mach_host_self()
+
+
+def read_vm_statistics():
+    """Read all page categories in one kernel snapshot."""
     if sys.platform != "darwin":
         return None
     try:
-        output = subprocess.check_output(
-            ["/usr/bin/vm_stat"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=0.7,
-        )
-    except (OSError, subprocess.SubprocessError):
+        query, host = _mach_host_api()
+        stats = VMStatistics64()
+        count = ctypes.c_uint32(ctypes.sizeof(stats) // 4)
+        # HOST_VM_INFO64 = 4; count is in 32-bit integer units.
+        result = query(host, 4, ctypes.byref(stats), ctypes.byref(count))
+        required = VMStatistics64.internal_page_count.offset + 4
+        if result != 0 or count.value * 4 < required:
+            return None
+        return stats
+    except (OSError, AttributeError, ValueError):
         return None
-    return parse_compressor_bytes(output)
+
+
+def read_reserved_memory(total):
+    """Estimate RAM reserved outside VM page accounting, when exposed."""
+    if sys.platform != "darwin":
+        return 0
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        query = lib.sysctlbyname
+        query.argtypes = [
+            ctypes.c_char_p, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        query.restype = ctypes.c_int
+        usable = ctypes.c_uint64()
+        size = ctypes.c_size_t(ctypes.sizeof(usable))
+        result = query(
+            b"hw.memsize_usable", ctypes.byref(usable), ctypes.byref(size),
+            None, 0,
+        )
+        if (result == 0 and size.value == ctypes.sizeof(usable)
+                and 0 < usable.value <= total):
+            return total - usable.value
+    except (OSError, AttributeError, ValueError):
+        pass
+    return 0
+
+
+def memory_from_pages(total, page_size, stats, swap_used, pressure,
+                      reserved=0):
+    """Estimate Activity Monitor's RAM categories from Mach page counts.
+
+    Anonymous non-purgeable pages approximate App Memory. File-backed and
+    purgeable pages are treated as cached, not as committed app memory.
+    Compressor storage uses physical occupied pages, never logical pages.
+    """
+    app = max(0, stats.internal_page_count - stats.purgeable_count)
+    app *= page_size
+    wired = stats.wire_count * page_size + reserved
+    compressed = stats.compressor_page_count * page_size
+    cached = (stats.external_page_count + stats.purgeable_count) * page_size
+    used = app + wired + compressed
+    if total <= 0 or page_size <= 0 or reserved < 0 or used > total:
+        raise ValueError("Invalid physical memory snapshot")
+    return MemorySnapshot(
+        total=total,
+        used=used,
+        available=total - used,
+        wired=wired,
+        swap_used=swap_used,
+        pressure=pressure,
+        app_memory=app,
+        compressed=compressed,
+        cached=cached,
+    )
+
+
+class RUsageInfoV0(ctypes.Structure):
+    """Layout of rusage_info_v0 from sys/resource.h."""
+
+    _fields_ = (
+        [("uuid", ctypes.c_uint8 * 16)]
+        + [(name, ctypes.c_uint64) for name in (
+            "user_time", "system_time", "pkg_idle_wkups",
+            "interrupt_wkups", "pageins", "wired_size", "resident_size",
+            "phys_footprint", "proc_start_abstime", "proc_exit_abstime",
+        )]
+    )
+
+
+@lru_cache(maxsize=1)
+def _proc_rusage_api():
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    query = lib.proc_pid_rusage
+    query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    query.restype = ctypes.c_int
+    return query
+
+
+def read_process_footprint(pid):
+    """Read the kernel's attributed physical footprint, if accessible."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        info = RUsageInfoV0()
+        if _proc_rusage_api()(pid, 0, ctypes.byref(info)) == 0:
+            return info.phys_footprint
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def format_group_footprint(records):
+    """Do not present an incomplete sum as a complete footprint."""
+    values = [r.footprint for r in records if r.footprint is not None]
+    if not values:
+        return "—"
+    prefix = "≥ " if len(values) < len(records) else ""
+    return prefix + format_process_memory(sum(values))
 
 
 def read_memory_pressure():
@@ -147,16 +296,21 @@ def read_memory_pressure():
 
 
 def sample_memory():
-    """Sample system memory without running external processes."""
+    """Use one native snapshot; never silently substitute psutil.used."""
     mem = psutil.virtual_memory()
     swap = psutil.swap_memory()
+    pressure = read_memory_pressure()
+    stats = read_vm_statistics()
+    if stats is not None:
+        try:
+            return memory_from_pages(
+                mem.total, os.sysconf("SC_PAGE_SIZE"), stats, swap.used,
+                pressure, reserved=read_reserved_memory(mem.total),
+            )
+        except (OSError, ValueError):
+            pass
     return MemorySnapshot(
-        total=mem.total,
-        used=mem.used,
-        available=mem.available,
-        wired=getattr(mem, "wired", 0),
-        swap_used=swap.used,
-        pressure=read_memory_pressure(),
+        mem.total, None, None, None, swap.used, pressure,
     )
 
 
@@ -185,6 +339,7 @@ def sample_processes(username, excluded_pid=None):
                 rss=memory.rss,
                 created=data["create_time"],
                 bundle_path=bundle_from_executable(data["exe"]),
+                footprint=read_process_footprint(data["pid"]),
             ))
         except (psutil.NoSuchProcess, psutil.AccessDenied,
                 psutil.ZombieProcess):
@@ -235,8 +390,17 @@ def group_processes(records, running_apps=None):
         group.rss += record.rss
 
     for group in groups.values():
-        group.records.sort(key=lambda item: item.rss, reverse=True)
-    return sorted(groups.values(), key=lambda item: item.rss, reverse=True)
+        group.records.sort(
+            key=lambda item: (item.footprint is not None,
+                              item.footprint or 0),
+            reverse=True,
+        )
+    return sorted(
+        groups.values(),
+        key=lambda item: (item.missing_footprints < len(item.records),
+                          item.footprint),
+        reverse=True,
+    )
 
 
 def process_identity_matches(process, record, username):

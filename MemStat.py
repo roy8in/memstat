@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import threading
+from dataclasses import replace
 
 import objc
 import psutil
@@ -26,8 +27,8 @@ from PyObjCTools import AppHelper
 
 from memstat_core import (
     format_gib,
+    format_group_footprint,
     format_process_memory,
-    get_compressor_bytes,
     group_processes,
     process_identity_matches,
     sample_memory,
@@ -68,7 +69,6 @@ class MemStatApp(rumps.App):
         self.menu_generation = 0
         self._status_symbol = None
         self._sample_inflight = False
-        self._compressor_inflight = False
         self._group_rows = []
         self._process_rows = []
         self._process_by_pid = {}
@@ -85,9 +85,10 @@ class MemStatApp(rumps.App):
         try:
             memory = sample_memory()
             percent = memory.used_percent
+            title = "—" if percent is None else f"{percent:.0f}%"
             if hasattr(self, "_nsapp"):
                 button = self._nsapp.nsstatusitem.button()
-                button.setTitle_(f"{percent:.0f}%")
+                button.setTitle_(title)
                 if self._status_symbol is not None:
                     button.setImage_(self._status_symbol)
                 button.setImagePosition_(NSImageLeft)
@@ -95,10 +96,11 @@ class MemStatApp(rumps.App):
                     NSFont.monospacedDigitSystemFontOfSize_weight_(12.0, 0.0)
                 )
             else:
-                self.title = f"{percent:.0f}%"
+                self.title = title
             if self.is_menu_open:
                 self._update_summary(memory)
-        except (OSError, AttributeError, ValueError):
+        except (OSError, AttributeError, ValueError, psutil.Error):
+            self.title = "—"
             LOG.exception("Unable to refresh memory status")
 
     @rumps.timer(5)
@@ -106,7 +108,6 @@ class MemStatApp(rumps.App):
         if not self.is_menu_open:
             return
         self._request_process_sample()
-        self._request_compressor_sample()
 
     def _attach_menu_delegate(self):
         try:
@@ -134,7 +135,6 @@ class MemStatApp(rumps.App):
     def on_menu_open(self):
         self.is_menu_open = True
         self._rebuild_menu()
-        self._request_compressor_sample()
 
     def on_menu_close(self):
         self.is_menu_open = False
@@ -223,29 +223,24 @@ class MemStatApp(rumps.App):
             LOG.exception("Could not read system memory")
             memory = None
 
+        self._add_summary("Memory Used", "—", "memory", emphasis=True)
+        self._add_summary("Memory Pressure", "—", "pressure")
+        self.menu.add(rumps.separator)
+        for label, key in (
+            ("App Memory", "app"),
+            ("Wired", "wired"),
+            ("Compressed", "compressed"),
+            ("Cached Files", "cached"),
+            ("Available (est.)", "available"),
+            ("Swap Used", "swap"),
+        ):
+            self._add_summary(label, "—", key)
         if memory is not None:
-            self._add_summary(
-                "Memory", f"{format_gib(memory.used)} / "
-                f"{format_gib(memory.total)}", "memory", emphasis=True
-            )
-            self._add_summary(
-                "Memory Pressure", memory.pressure, "pressure"
-            )
-            self.menu.add(rumps.separator)
-            self._add_summary(
-                "Available", format_gib(memory.available), "available"
-            )
-            self._add_summary("Wired", format_gib(memory.wired), "wired")
-            self._add_summary("Compressed", "—", "compressed")
-            self._add_summary(
-                "Swap Used", format_gib(memory.swap_used), "swap"
-            )
-        else:
-            self.menu.add(self._make_item("Memory information unavailable"))
+            self._update_summary(memory)
 
         self.menu.add(rumps.separator)
         self.menu.add(self._make_item(
-            "TOP APPLICATIONS  ·  SUMMED RSS", bold=True
+            "TOP APPLICATIONS  ·  FOOTPRINT", bold=True
         ))
 
         try:
@@ -286,12 +281,12 @@ class MemStatApp(rumps.App):
 
     def _add_group_item(self, parent, group):
         name = self._truncate(group.name)
-        value = format_process_memory(group.rss)
+        value = format_group_footprint(group.records)
         item = self._make_item(name)
         self._set_two_column(item, name, value)
         item._menuitem.setToolTip_(
-            f"{group.name}: sum of process RSS; shared memory may be "
-            "counted more than once"
+            f"{group.name}: sum of attributed physical footprints; "
+            "not unique RAM or exact reclaimable memory. ≥ means partial."
         )
         if group.bundle_path:
             try:
@@ -308,9 +303,8 @@ class MemStatApp(rumps.App):
             f"{group.name}  ·  {len(group.records)} processes",
             bold=True,
         ))
-        item.add(self._make_item(
-            f"Summed RSS: {format_process_memory(group.rss)}"
-        ))
+        detail = self._make_item(f"Footprint: {value}")
+        item.add(detail)
         item.add(rumps.separator)
         for record in group.records[:TOP_PROCESS_COUNT]:
             self._add_process_item(item, record)
@@ -331,23 +325,24 @@ class MemStatApp(rumps.App):
             item.add(quit_item)
 
         parent.add(item)
-        self._group_rows.append((group, item, name))
+        self._group_rows.append((group, item, name, detail))
 
     def _add_process_item(self, parent, record):
         label = self._truncate(record.name, 24)
         item = self._make_item(label)
         self._set_two_column(
-            item, label, format_process_memory(record.rss)
+            item, label, format_process_memory(record.footprint)
         )
         item._menuitem.setToolTip_(
-            f"{record.name} (PID {record.pid})\nRSS: "
-            f"{format_process_memory(record.rss)}"
+            f"{record.name} (PID {record.pid})\nFootprint: "
+            f"{format_process_memory(record.footprint)}"
         )
         item.add(self._make_item(record.name))
         item.add(self._make_item(f"PID: {record.pid}"))
-        item.add(self._make_item(
-            f"RSS: {format_process_memory(record.rss)}"
-        ))
+        detail = self._make_item(
+            f"Footprint: {format_process_memory(record.footprint)}"
+        )
+        item.add(detail)
         item.add(rumps.separator)
         terminate = self._make_item(
             "Terminate Process…", callback=self._request_termination
@@ -355,7 +350,7 @@ class MemStatApp(rumps.App):
         terminate.process_record = record
         item.add(terminate)
         parent.add(item)
-        self._process_rows.append((record, item, label))
+        self._process_rows.append((record, item, label, detail))
 
     def _update_summary(self, memory):
         updates = {
@@ -364,6 +359,9 @@ class MemStatApp(rumps.App):
             "pressure": memory.pressure,
             "available": format_gib(memory.available),
             "wired": format_gib(memory.wired),
+            "app": format_gib(memory.app_memory),
+            "compressed": format_gib(memory.compressed),
+            "cached": format_gib(memory.cached),
             "swap": format_gib(memory.swap_used),
         }
         for key, value in updates.items():
@@ -371,31 +369,6 @@ class MemStatApp(rumps.App):
                 continue
             item, label, emphasis = self._summary_rows[key]
             self._set_two_column(item, label, value, emphasis)
-
-    def _request_compressor_sample(self):
-        if self._compressor_inflight:
-            return
-        self._compressor_inflight = True
-        generation = self.menu_generation
-
-        def worker():
-            try:
-                value = get_compressor_bytes()
-            except Exception:
-                LOG.exception("Compressor query failed")
-                value = None
-            AppHelper.callAfter(self._show_compressor, generation, value)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _show_compressor(self, generation, compressed):
-        self._compressor_inflight = False
-        if not self.is_menu_open or generation != self.menu_generation:
-            return
-        if "compressed" in self._summary_rows:
-            item, label, _ = self._summary_rows["compressed"]
-            value = format_gib(compressed) if compressed is not None else "—"
-            self._set_two_column(item, label, value)
 
     def _request_process_sample(self):
         if self._sample_inflight:
@@ -421,24 +394,34 @@ class MemStatApp(rumps.App):
         if processes is None:
             return
         latest = {record.pid: record for record in processes}
-        for original, item, label in self._process_rows:
+        for original, item, label, detail in self._process_rows:
             current = latest.get(original.pid)
             if current is None or abs(
                     current.created - original.created) >= 0.01:
                 item._menuitem.setEnabled_(False)
-                self._set_two_column(item, label, "Exited")
+                value = "Exited"
             else:
-                self._set_two_column(
-                    item, label, format_process_memory(current.rss)
-                )
-        for group, item, name in self._group_rows:
-            total = 0
+                value = format_process_memory(current.footprint)
+            self._set_two_column(item, label, value)
+            detail.title = f"Footprint: {value}"
+            item._menuitem.setToolTip_(
+                f"{original.name} (PID {original.pid})\nFootprint: {value}"
+            )
+        for group, item, name, detail in self._group_rows:
+            current_records = []
             for original in group.records:
                 current = latest.get(original.pid)
                 if current and abs(
                         current.created - original.created) < 0.01:
-                    total += current.rss
-            self._set_two_column(item, name, format_process_memory(total))
+                    current_records.append(current)
+                else:
+                    # Absent processes may have exited or become inaccessible.
+                    current_records.append(
+                        replace(original, footprint=None)
+                    )
+            value = format_group_footprint(current_records)
+            self._set_two_column(item, name, value)
+            detail.title = f"Footprint: {value}"
 
     def _check_safe_process(self, record):
         if record.pid == os.getpid() or record.name in PROTECTED_NAMES:

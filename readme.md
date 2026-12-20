@@ -4,12 +4,12 @@
 
 MemStat shows memory usage in the menu bar, groups related application processes, and lets you inspect or safely request termination of individual processes. It uses a native macOS menu rather than a separate window.
 
-> **Release status:** v1.1.0-beta.1 is a preview release. The existing v1.0.0 download is the older design. Download the new **MemStat-AppleSilicon.zip** from the [Releases page](https://github.com/roy8in/memstat/releases) after the new preview release is published.
+> **Release status:** v1.2.0-beta.1 is a preview release. The existing v1.0.0 and v1.1.0-beta.1 downloads use older memory accounting. Download the new **MemStat-AppleSilicon.zip** from the [Releases page](https://github.com/roy8in/memstat/releases) after the new preview release is published.
 
 ## 1. Install (no Python or Terminal required)
 
 1. Open **[GitHub Releases](https://github.com/roy8in/memstat/releases)**.
-2. Select **MemStat v1.1.0-beta.1 (Apple Silicon)**. Do not download the older v1.0.0 build if you want the redesigned menu.
+2. Select **MemStat v1.2.0-beta.1 (Apple Silicon)**. Use this version for the updated memory accounting.
 3. Under **Assets**, download **`MemStat-AppleSilicon.zip`**. The `.sha256` file is an optional checksum, not the app.
 4. Double-click the ZIP to extract **`MemStat.app`**.
 5. Drag **`MemStat.app`** into Finder → **Applications**.
@@ -40,11 +40,13 @@ Do not disable Gatekeeper globally or run commands that strip quarantine protect
 
 | Row | Meaning |
 | --- | --- |
-| Memory | RAM in use / total RAM, shown in **GiB**. The percentage in the menu bar uses these same numbers. |
+| Memory Used | Estimated RAM in use / total RAM, shown in **GiB**. The percentage in the menu bar uses these same numbers. |
 | Memory Pressure | macOS pressure state (Normal / Warning / Critical), if available. Otherwise **Unavailable**. |
-| Available | Memory that the system reports as available. |
-| Wired | Wired RAM in use. |
-| Compressed | Physical space occupied by the macOS memory compressor, read from `vm_stat`. **—** means the value is not available. |
+| App Memory | Estimated non-purgeable anonymous RAM. |
+| Available (est.) | Physical total minus Memory Used; includes reclaimable memory and is not a guarantee of allocation capacity. |
+| Wired | Wired RAM plus reserved RAM when macOS exposes usable memory. |
+| Compressed | Physical space occupied by the macOS memory compressor, from the same Mach statistics snapshot. **—** means the value is not available. |
+| Cached Files | Estimated file-backed and purgeable RAM. |
 | Swap Used | Swap space currently in use. |
 | Top Applications | Groups of processes belonging to one recognized `.app` bundle. Other processes are shown individually. |
 
@@ -58,7 +60,7 @@ Do not disable Gatekeeper globally or run commands that strip quarantine protect
 
 ### A note about app memory totals
 
-Application totals are **summed RSS (resident set size)**. Shared memory can be counted multiple times, so this is *not* a precise measurement of unique RAM consumption or memory that closing the app will free. It may differ from Activity Monitor's **Memory** column.
+Application totals sum the kernel's **physical footprint** of accessible processes, not RSS. This includes memory attributed by macOS (including relevant compressed and graphics allocations). A prefix of **≥** means some process footprints were unavailable; **—** means no measurement is available. Group totals are not unique physical RAM, cannot be added to the system total, and do not predict memory freed by quitting an app.
 
 ## 3. Update MemStat
 
@@ -82,10 +84,10 @@ MemStat does not currently update itself. No Python installation is required for
 | No menu-bar item | Confirm MemStat is running in Activity Monitor; check for hidden menu-bar items if the menu bar is crowded. There is no Dock icon. |
 | macOS prevents launch | Follow the **Privacy & Security → Open Anyway** steps above, subject to your Mac's security policy. |
 | Memory Pressure says `Unavailable` | The system pressure interface is undocumented and may be unavailable. RAM figures still work. `Unavailable` is not the same as `Normal`. |
-| Compressed says `—` | The background `vm_stat` query has not completed or failed. Reopen the menu. |
+| Memory or Compressed says `—` | The native VM statistics query failed or returned inconsistent data. MemStat retries automatically. |
 | Application is not grouped as expected | Process grouping relies on readable executable paths, app bundles and process ancestry. Some helper processes may remain separate. |
 | Terminate fails | The process may have exited, changed identity, or be protected. Reopen the menu and check Activity Monitor. |
-| Numbers differ from Activity Monitor | This app shows summed RSS for process groups, which is not the same metric as Activity Monitor's app memory footprint. |
+| Numbers differ from Activity Monitor | MemStat estimates system memory using Mach VM categories. Apple does not publish Activity Monitor's exact calculation. Sampling times, OS versions, accounting categories and inaccessible processes may cause differences. |
 
 Report reproducible issues in [GitHub Issues](https://github.com/roy8in/memstat/issues), ideally including the macOS version, MemStat version, and the exact message or screenshot. Avoid including sensitive process arguments or private data.
 
@@ -109,16 +111,23 @@ Copy **`dist/MemStat.app`** to **Applications**. This creates a local build, not
 
 - Pull requests run tests and build a **native arm64** `.app` on an Apple Silicon macOS GitHub Actions runner.
 - The workflow verifies that the executable is `arm64`, checks the menu-bar bundle configuration and packages **`MemStat-AppleSilicon.zip`**.
-- Merging to `main` triggers the same checks and publishes the **v1.1.0-beta.1** preview release **only if the build succeeds**. A published version is not overwritten by later pushes.
+- Merging to `main` triggers the same checks and publishes the **v1.2.0-beta.1** preview release **only if the build succeeds**. A published version is not overwritten by later pushes.
 - A passing CI build verifies packaging and imports, **not** interactive menu behavior or a successful first launch on a physical Mac. Please report any problems after installation.
 
-## 7. Technical details and limitations
+## 7. Validate on a physical Mac
+
+Compare the menu and Activity Monitor → Memory with the model unloaded, loaded, and actively generating. Check Memory Used, App Memory, Wired, Compressed, Cached Files and Swap Used at each stage. Compare the local LLM process footprint with the Memory column. Wait for both apps to refresh before comparing; a new worker process appears after reopening the menu. A model can reserve or cache memory without using it all immediately.
+
+## 8. Technical details and limitations
 
 - Implementation: Python, rumps, PyObjC/AppKit, psutil, py2app.
 - Supported architecture for this build: **Apple Silicon (`arm64`) only**. Tested by CI on the macOS 15 Apple Silicon runner; other macOS versions require real-device validation.
-- The memory-percentage metric is `psutil.virtual_memory().used / total`, representing active + wired memory under the current macOS psutil implementation. It is **not** a Memory Pressure measurement.
+- The memory-percentage metric is estimated Memory Used divided by installed physical memory. Memory Used = non-purgeable anonymous pages + wired pages (plus reserved RAM if reported) + pages physically occupied by the compressor. All page counts are converted using the OS page size. Cached memory and swap are not added to Memory Used.
+- Native counters are read together with `host_statistics64(HOST_VM_INFO64)`; process footprints come from `proc_pid_rusage(RUSAGE_INFO_V0)`. No separate GPU memory amount is added to unified RAM. If the native VM query fails, MemStat displays unavailable rather than falling back to active + wired.
+- This is an Activity Monitor-style estimate, not a guaranteed byte-for-byte match. The optional `hw.memsize_usable` sysctl may be unavailable and is used only to estimate reserved RAM. Available is the complement of the estimated used memory, not a direct memory-pressure metric.
 - The Memory Pressure state uses an **undocumented macOS interface**, so it may show `Unavailable` on some systems.
 - The app processes only processes accessible to the current account; it cannot replace Activity Monitor.
 - The preview build is ad-hoc signed for native execution when built by py2app, but **not Apple Developer ID signed or notarized**.
 
 © MemStat contributors. See repository history and GitHub Issues for changes and support.
+
