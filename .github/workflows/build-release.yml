@@ -121,6 +121,11 @@ jobs:
             echo "Release $RELEASE_TAG already exists; refusing to overwrite it."
             exit 0
           fi
-          gh release create "$RELEASE_TAG" MemStat-AppleSilicon.zip MemStat-AppleSilicon.zip.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --title "MemStat $RELEASE_TAG (Apple Silicon)" --prerelease --notes "In-app updates for Apple Silicon Macs. Install this build once per Mac, then use Check for Updates…. Download MemStat-AppleSilicon.zip, extract MemStat.app and move it into Applications. Automated tests and packaging checks passed; interactive UI on a physical Mac remains untested. Not Developer ID signed or notarized. See README for the safe first-launch procedure."
+          current=$(gh api "repos/$GH_REPO/commits/main" --jq '.sha')
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skip this superseded build."
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" MemStat-AppleSilicon.zip MemStat-AppleSilicon.zip.sha256 --repo "$GH_REPO" --target main --title "MemStat $RELEASE_TAG (Apple Silicon)" --prerelease --notes "In-app updates for Apple Silicon Macs. Install this build once per Mac, then use Check for Updates…. Download MemStat-AppleSilicon.zip, extract MemStat.app and move it into Applications. Automated tests and packaging checks passed; interactive UI on a physical Mac remains untested. Not Developer ID signed or notarized. See README for the safe first-launch procedure."
           digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '.assets[] | select(.name=="MemStat-AppleSilicon.zip") | .digest')
           test "$digest" = "sha256:$(sha256sum MemStat-AppleSilicon.zip | cut -d' ' -f1)"
