@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      ready: ${{ steps.signature.outputs.ready }}
     name: Build and check arm64 app
     runs-on: macos-15
     timeout-minutes: 35
@@ -40,11 +42,39 @@ jobs:
           python -m compileall -q MemStat.py memstat_core.py
           python -c "import MemStat; import memstat_core"
 
+      - name: Fetch Sparkle and prepare the public key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_KEY: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.SPARKLE_PRIVATE_KEY || '' }}
+        run: |
+          set -euo pipefail
+          archive=Sparkle-2.11.1.tar.xz
+          gh release download 2.11.1 -R sparkle-project/Sparkle -p "$archive"
+          digest=$(gh api repos/sparkle-project/Sparkle/releases/tags/2.11.1 --jq '.assets[] | select(.name=="Sparkle-2.11.1.tar.xz") | .digest')
+          test "$digest" = "sha256:$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          mkdir "$RUNNER_TEMP/sparkle"
+          cd "$RUNNER_TEMP/sparkle"
+          tar -xf "$GITHUB_WORKSPACE/$archive"
+          if [[ -n "$PRIVATE_KEY" ]]; then
+            umask 077
+            trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+            printf '%s' "$PRIVATE_KEY" > "$RUNNER_TEMP/key"
+            bin/generate_keys -f "$RUNNER_TEMP/key"
+            echo "SIGNED_RELEASE=yes" >> "$GITHUB_ENV"
+          else
+            bin/generate_keys
+            echo "::notice::Disposable signing key for tests only. Publishing disabled."
+          fi
+          key=$(bin/generate_keys -p)
+          test "${#key}" -eq 44
+          echo "SPARKLE_PUBLIC_KEY=$key" >> "$GITHUB_ENV"
+
       - name: Build standalone application
         run: python setup.py py2app
 
       - name: Thin bundle to arm64 and re-sign
         run: |
+          ditto "$RUNNER_TEMP/sparkle/Sparkle.framework" dist/MemStat.app/Contents/Frameworks/Sparkle.framework
           mv dist/MemStat.app dist/MemStat-unthinned.app
           ditto --arch arm64 dist/MemStat-unthinned.app dist/MemStat.app
           rm -rf dist/MemStat-unthinned.app
@@ -66,43 +96,103 @@ jobs:
           done < <(find dist/MemStat.app -type f -print0)
           codesign --verify --deep --strict dist/MemStat.app
 
+      - name: Load the bundled updater
+        run: |
+          python - <<'PY'
+          import os
+          import objc
+          from Foundation import NSBundle
+          from updater import MemStatChannels
+
+          path = os.path.abspath("dist/MemStat.app/Contents/Frameworks/Sparkle.framework")
+          assert NSBundle.bundleWithPath_(path).load()
+          cls = objc.lookUpClass("SPUStandardUpdaterController")
+          assert cls.instancesRespondToSelector_(b"initWithStartingUpdater:updaterDelegate:userDriverDelegate:")
+          assert MemStatChannels.alloc().init().allowedChannelsForUpdater_(None) is not None
+          PY
+
       - name: Package app for Finder installation
         run: |
           ditto -c -k --sequesterRsrc --keepParent dist/MemStat.app MemStat-AppleSilicon.zip
           shasum -a 256 MemStat-AppleSilicon.zip > MemStat-AppleSilicon.zip.sha256
 
+      - name: Test signature verification and create feed
+        run: |
+          set -euo pipefail
+          python -m pip install cryptography
+          echo '<rss version="2.0"><channel><title>MemStat</title></channel></rss>' > test.xml
+          "$RUNNER_TEMP/sparkle/bin/sign_update" -p MemStat-AppleSilicon.zip | python appcast.py "$SPARKLE_PUBLIC_KEY" test.xml
+          if [[ "${SIGNED_RELEASE:-}" = yes ]]; then
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          fi
+        id: signature
+
       - name: Upload installable artifact
+        if: steps.signature.outputs.ready == 'yes'
         uses: actions/upload-artifact@v4
         with:
           name: MemStat-AppleSilicon
           path: |
             MemStat-AppleSilicon.zip
             MemStat-AppleSilicon.zip.sha256
+            test.xml
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
   publish:
-    name: Publish preview release
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download built app
-        uses: actions/download-artifact@v4
+      - name: Require the persistent signing key
+        if: needs.build.outputs.ready != 'yes'
+        run: |
+          echo "::error::Set SPARKLE_PRIVATE_KEY in Actions secrets and run this workflow again."
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
         with:
           name: MemStat-AppleSilicon
-
-      - name: Create preview release if missing
+      - name: Publish ZIP and update the Sparkle feed
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: v1.2.0-beta.1
         run: |
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG already exists; refusing to overwrite it."
-            exit 0
+          set -euo pipefail
+          shasum -a 256 -c MemStat-AppleSilicon.zip.sha256
+          tag=$(python -c 'from version import VERSION; print("v"+VERSION)')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release download "$tag" -p 'MemStat-AppleSilicon.zip' -D existing
+            cmp existing/MemStat-AppleSilicon.zip MemStat-AppleSilicon.zip
           fi
-          gh release create "$RELEASE_TAG" MemStat-AppleSilicon.zip MemStat-AppleSilicon.zip.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --title "MemStat $RELEASE_TAG (Apple Silicon)" --prerelease --notes "Apple Silicon-only preview app. Download MemStat-AppleSilicon.zip, extract MemStat.app and move it into Applications. Automated tests and packaging checks passed; interactive UI on a physical Mac remains untested. Not Developer ID signed or notarized. See README for the safe first-launch procedure."
+          api="repos/$GITHUB_REPOSITORY"
+          if ! gh api "$api/git/ref/heads/appcast" >/dev/null; then
+            gh api -X POST "$api/git/refs" -f ref=refs/heads/appcast -f sha="$GITHUB_SHA"
+          fi
+          args=()
+          if gh api "$api/contents/appcast.xml?ref=appcast" > prior.json; then
+            args+=(-f "sha=$(jq -r .sha prior.json)")
+            jq -r .content prior.json | base64 -d > appcast.xml
+            python - <<'PY'
+          from xml.etree import ElementTree as ET
+          from appcast import S, append_release
 
+          feed = ET.parse("appcast.xml")
+          new = ET.parse("test.xml").find("channel")
+          zip_file = new.find("item/enclosure")
+          append_release(feed, new.findtext(S + "signingKey"),
+                         zip_file.get(S + "edSignature"),
+                         zip_file.get("length"))
+          ET.indent(feed)
+          feed.write("test.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          fi
+          if [[ ! -d existing ]]; then
+            flags=()
+            if [[ "$tag" == *-beta.* ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" MemStat-AppleSilicon.zip MemStat-AppleSilicon.zip.sha256 --target "$GITHUB_SHA" --title "MemStat $tag (Apple Silicon)" "${flags[@]}" --notes "Install once on each Apple Silicon Mac. Use Check for Updates… for future releases. ZIP signed with Sparkle. App is ad-hoc signed and has no Apple notarization. See README for first launch."
+          fi
+          gh api -X PUT "$api/contents/appcast.xml" -f branch=appcast -f message="Publish $tag" -f content="$(base64 -w0 test.xml)" "${args[@]}"

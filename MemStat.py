@@ -25,6 +25,7 @@ from AppKit import (
 )
 from PyObjCTools import AppHelper
 
+from updater import Updates
 from memstat_core import (
     format_gib,
     format_group_footprint,
@@ -63,6 +64,7 @@ class MenuDelegate(NSObject):
 class MemStatApp(rumps.App):
     def __init__(self):
         super().__init__("MemStat", title="—", quit_button=None)
+        self.updates = Updates()
         self.username = getpass.getuser()
         self.is_menu_open = False
         self.delegate_set = False
@@ -81,6 +83,9 @@ class MemStatApp(rumps.App):
     @rumps.timer(2)
     def update_status_timer(self, _):
         if not self.delegate_set and hasattr(self, "_nsapp"):
+            if not hasattr(self, "_updates_started"):
+                self._updates_started = True
+                self.updates.initialize()
             self._attach_menu_delegate()
         try:
             memory = sample_memory()
@@ -275,6 +280,9 @@ class MemStatApp(rumps.App):
         self.menu.add(self._make_item(
             "Open Activity Monitor", callback=self._open_activity_monitor
         ))
+        self.menu.add(rumps.separator)
+        self.updates.add_menu(self.menu)
+        self.menu.add(rumps.separator)
         self.menu.add(self._make_item(
             "Quit MemStat", callback=rumps.quit_application
         ))
