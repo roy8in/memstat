@@ -1,12 +1,9 @@
 """Build the menu-bar app with py2app."""
 
-import os
-
 from setuptools import setup
 
-from version import BUILD, BUNDLE_ID, FEED, VERSION
+from version import BUILD, BUNDLE_ID, VERSION
 
-PUBLIC_KEY = os.getenv("SPARKLE_PUBLIC_KEY")
 APP = ["MemStat.py"]
 OPTIONS = {
     "argv_emulation": False,
@@ -18,22 +15,14 @@ OPTIONS = {
         "CFBundleShortVersionString": VERSION.split("-")[0],
         "CFBundleVersion": str(BUILD),
         "CFBundleIdentifier": BUNDLE_ID,
+        "MemStatVersion": VERSION,
     },
     "packages": ["rumps", "psutil", "AppKit"],
     "includes": [
-        "memstat_core", "updater", "version", "PyObjCTools.AppHelper",
+        "memstat_core", "updater", "releases", "version",
+        "PyObjCTools.AppHelper",
     ],
 }
-
-if PUBLIC_KEY:
-    OPTIONS["plist"].update({
-        "SUFeedURL": FEED,
-        "SUPublicEDKey": PUBLIC_KEY,
-        "SUEnableAutomaticChecks": True,
-        "SUAllowsAutomaticUpdates": False,
-        "SUScheduledCheckInterval": 86400,
-        "SUVerifyUpdateBeforeExtraction": True,
-    })
 
 setup(
     app=APP,

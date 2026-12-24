@@ -1,79 +1,129 @@
-"""Bridge the status item to Sparkle on the main Cocoa thread."""
+"""Main-thread user interaction with asynchronous release checks."""
 
 import logging
+import re
+import sys
+import threading
+import time
+from pathlib import Path
 
-import objc
 import rumps
-from Foundation import NSBundle, NSSet, NSObject, NSUserDefaults
+from Foundation import NSBundle, NSUserDefaults
+from PyObjCTools import AppHelper
 
+from releases import check, install, stage
 from version import VERSION
 
-BETA_KEY = "MemStatIncludeBeta"
-
-
-class MemStatChannels(NSObject):
-    def allowedChannelsForUpdater_(self, updater):
-        if NSUserDefaults.standardUserDefaults().boolForKey_(BETA_KEY):
-            return NSSet.setWithObject_("beta")
-        return NSSet.set()
+AUTO = "MemStatAutomaticChecks"
+BETA = "MemStatIncludeBeta"
+LAST = "MemStatLastCheck"
+SKIP = "MemStatSkippedRelease"
 
 
 class Updates:
     def __init__(self):
-        self.controller = None
         self.defaults = NSUserDefaults.standardUserDefaults()
-        self.defaults.registerDefaults_({BETA_KEY: "-beta." in VERSION})
-        self.channels = MemStatChannels.alloc().init()
+        self.defaults.registerDefaults_({BETA: "-beta." in VERSION,
+                                         AUTO: True})
+        self.app = Path(NSBundle.mainBundle().bundlePath())
+        self.busy = False
+        self.started = False
+        self.next_check = 0
 
-    def start(self):
-        bundle = NSBundle.mainBundle()
-        if not bundle.objectForInfoDictionaryKey_("SUPublicEDKey"):
+    def tick(self):
+        if not self.started:
+            self.started = True
+            for arg in sys.argv[1:]:
+                match = re.fullmatch(r"--memstat-ready=(\.memstat-\w+)", arg)
+                if match:
+                    try:
+                        folder = self.app.parent / match[1]
+                        (folder / "ready").touch(exist_ok=False)
+                    except OSError:
+                        logging.exception("Could not acknowledge update")
+        now = time.time()
+        if self.busy or now < self.next_check:
             return
-        path = bundle.privateFrameworksPath() + "/Sparkle.framework"
-        framework = NSBundle.bundleWithPath_(path)
-        if not framework or not framework.load():
-            raise RuntimeError("Unable to load the Sparkle framework")
-        cls = objc.lookUpClass("SPUStandardUpdaterController")
-        create = cls.alloc().initWithStartingUpdater_updaterDelegate_userDriverDelegate_  # noqa: E501
-        self.controller = create(True, self.channels, None)
-        if not self.controller:
-            raise RuntimeError("Sparkle initialization failed")
-
-    def initialize(self):
-        try:
-            self.start()
-        except Exception:
-            logging.exception("Could not start update checks")
+        self.next_check = now + 60
+        elapsed = now - self.defaults.doubleForKey_(LAST)
+        if self.defaults.boolForKey_(AUTO) and not 0 <= elapsed < 86400:
+            self.begin(False)
 
     def add_menu(self, menu):
         menu.add(rumps.MenuItem("About MemStat", callback=self.about))
-        menu.add(rumps.MenuItem("Check for Updates…", callback=self.check))
-        if self.controller:
-            auto = rumps.MenuItem("Automatically Check for Updates",
-                                  callback=self.toggle_auto)
-            auto.state = self.controller.updater().automaticallyChecksForUpdates()  # noqa: E501
-            menu.add(auto)
-            beta = rumps.MenuItem("Include Beta Releases",
-                                  callback=self.toggle_beta)
-            beta.state = self.defaults.boolForKey_(BETA_KEY)
-            menu.add(beta)
+        menu.add(rumps.MenuItem("Check for Updates…", callback=self.manual))
+        for key, label in ((AUTO, "Automatically Check for Updates"),
+                           (BETA, "Include Beta Releases")):
+            item = rumps.MenuItem(label, callback=self.toggle)
+            item.preference = key
+            item.state = self.defaults.boolForKey_(key)
+            menu.add(item)
 
     @staticmethod
     def about(_):
         rumps.alert("MemStat " + VERSION, "Memory monitor for Apple Silicon")
 
-    def check(self, _):
-        if self.controller:
-            self.controller.checkForUpdates_(None)
+    def toggle(self, sender):
+        sender.state = not sender.state
+        self.defaults.setBool_forKey_(sender.state, sender.preference)
+
+    def manual(self, _):
+        if self.busy:
+            rumps.alert("Update already in progress")
         else:
-            rumps.alert("Updates unavailable",
-                        "Install the official build from GitHub Releases.")
+            self.begin(True)
 
-    def toggle_auto(self, sender):
-        updater = self.controller.updater()
-        updater.setAutomaticallyChecksForUpdates_(not sender.state)
-        sender.state = updater.automaticallyChecksForUpdates()
+    def run(self, task, done, manual):
+        self.busy = True
 
-    def toggle_beta(self, sender):
-        self.defaults.setBool_forKey_(not sender.state, BETA_KEY)
-        sender.state = self.defaults.boolForKey_(BETA_KEY)
+        def worker():
+            try:
+                result = task()
+            except Exception as error:
+                logging.exception("Update failed")
+                AppHelper.callAfter(self.failed, str(error), manual)
+            else:
+                AppHelper.callAfter(done, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def failed(self, message, manual):
+        self.busy = False
+        self.next_check = time.time() + 3600
+        if manual:
+            rumps.alert("Update failed", message)
+
+    def begin(self, manual):
+        beta = self.defaults.boolForKey_(BETA)
+        self.run(lambda: check(beta),
+                 lambda result: self.offer(result, manual), manual)
+
+    def offer(self, result, manual):
+        self.defaults.setDouble_forKey_(time.time(), LAST)
+        self.busy = False
+        if not result:
+            if manual:
+                rumps.alert("MemStat " + VERSION + " is up to date.")
+            return
+        tag = result[0]
+        if not manual and tag == self.defaults.stringForKey_(SKIP):
+            return
+        answer = rumps.alert(
+            title=f"MemStat {tag} is available",
+            message=(f"Current version: {VERSION}\n\nDownload from GitHub, "
+                     "verify SHA-256 and restart MemStat?"),
+            ok="Install Update", cancel="Remind Me Later",
+            other="Skip This Version",
+        )
+        if answer == 1:
+            self.run(lambda: stage(self.app, result), self.restart, True)
+        elif answer == -1:
+            self.defaults.setObject_forKey_(tag, SKIP)
+
+    def restart(self, folder):
+        try:
+            install(self.app, folder)
+        except OSError as error:
+            self.failed(str(error), True)
+            return
+        rumps.quit_application()

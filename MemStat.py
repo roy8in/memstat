@@ -82,10 +82,8 @@ class MemStatApp(rumps.App):
 
     @rumps.timer(2)
     def update_status_timer(self, _):
+        self.updates.tick()
         if not self.delegate_set and hasattr(self, "_nsapp"):
-            if not hasattr(self, "_updates_started"):
-                self._updates_started = True
-                self.updates.initialize()
             self._attach_menu_delegate()
         try:
             memory = sample_memory()

@@ -4,12 +4,12 @@
 
 MemStat shows memory usage in the menu bar, groups related application processes, and lets you inspect or safely request termination of individual processes. It uses a native macOS menu rather than a separate window.
 
-> **Release status:** v1.2.0-beta.1 is a preview release. The existing v1.0.0 and v1.1.0-beta.1 downloads use older memory accounting. Download the new **MemStat-AppleSilicon.zip** from the [Releases page](https://github.com/roy8in/memstat/releases) after the new preview release is published.
+> **v1.3.0-beta.1** introduces in-app updates. Install the ZIP once on **each** Apple Silicon Mac, including Mac mini and MacBook Air/Pro. Preferences and updates are independent on each Mac. Intel Macs are unsupported.
 
 ## 1. Install (no Python or Terminal required)
 
 1. Open **[GitHub Releases](https://github.com/roy8in/memstat/releases)**.
-2. Select **MemStat v1.2.0-beta.1 (Apple Silicon)**. Use this version for the updated memory accounting.
+2. Select **MemStat v1.3.0-beta.1 (Apple Silicon)**. If upgrading from an older version, quit MemStat before replacing it.
 3. Under **Assets**, download **`MemStat-AppleSilicon.zip`**. The `.sha256` file is an optional checksum, not the app.
 4. Double-click the ZIP to extract **`MemStat.app`**.
 5. Drag **`MemStat.app`** into Finder → **Applications**.
@@ -64,12 +64,19 @@ Application totals sum the kernel's **physical footprint** of accessible process
 
 ## 3. Update MemStat
 
-1. Click the menu-bar MemStat item and choose **Quit MemStat**.
-2. Download the newer **`MemStat-AppleSilicon.zip`** from [Releases](https://github.com/roy8in/memstat/releases).
-3. Extract the app and drag the new **MemStat.app** into **Applications**, selecting **Replace** when Finder asks.
-4. Open MemStat again. If you added it to Login Items, check that the entry still points to the app in **Applications**.
+1. Choose **About MemStat** to see the installed version. Choose **Check for Updates…** to check GitHub immediately.
+2. Select **Install Update** to download the Apple Silicon ZIP, verify it, replace the app and restart. Keep MemStat running during the download. No Terminal, Python installation, GitHub account or signing key is required.
+3. **Remind Me Later** defers the offer until the next check. **Skip This Version** hides that release from automatic checks. Manual checks still show it.
 
-MemStat does not currently update itself. No Python installation is required for released ZIP builds.
+**Automatically Check for Updates** checks on first launch and approximately daily while running. No update installs without confirmation. Turn it off for manual checks only. **Include Beta Releases** is initially enabled for preview builds. Turn it off to receive newer stable releases only. This never downgrades the installed version.
+
+Checks contact the public GitHub Releases API and send a versioned user agent. No memory data or process names are uploaded. The updater checks the exact release URL, byte count and GitHub API SHA-256 digest before extraction, then checks the bundle ID, version, increasing build number, Apple Silicon executable and local code signature. This relies on GitHub and repository security. A matching digest and ad-hoc signature do not authenticate the developer independently.
+
+### If an update fails
+
+- Keep the name **MemStat.app** in a writable **/Applications** or **~/Applications** folder. For a read-only folder, download manually and replace the old copy in Finder. No administrator password is requested by the updater.
+- If GitHub is offline, rate-limited or missing a digest, retry later. A failed download or validation leaves the current app in place.
+- If the replacement cannot launch, the helper attempts to restore the previous copy. If startup cannot be confirmed but a MemStat process is still running, Finder opens the staging folder. Quit MemStat before manually restoring **previous.app** as **MemStat.app**. Check Login Items after replacement.
 
 ## 4. Uninstall
 
@@ -111,10 +118,12 @@ Copy **`dist/MemStat.app`** to **Applications**. This creates a local build, not
 
 - Pull requests run tests and build a **native arm64** `.app` on an Apple Silicon macOS GitHub Actions runner.
 - The workflow verifies that the executable is `arm64`, checks the menu-bar bundle configuration and packages **`MemStat-AppleSilicon.zip`**.
-- Merging to `main` triggers the same checks and publishes the **v1.2.0-beta.1** preview release **only if the build succeeds**. A published version is not overwritten by later pushes.
+- Merging to `main` triggers the same checks and publishes the **v1.3.0-beta.1** preview release **only if the build succeeds**. For future releases increment BUILD and VERSION in version.py and update RELEASE_TAG and the release notes in the workflow. Use vX.Y.Z-beta.N for previews and vX.Y.Z without the prerelease flag for stable releases. A published version is not overwritten by later pushes.
 - A passing CI build verifies packaging and imports, **not** interactive menu behavior or a successful first launch on a physical Mac. Please report any problems after installation.
 
 ## 7. Validate on a physical Mac
+
+On each Mac, check About, manual checks and both preferences. When a newer build exists, confirm the restart and new version, then check that the other Mac remains unchanged.
 
 Compare the menu and Activity Monitor → Memory with the model unloaded, loaded, and actively generating. Check Memory Used, App Memory, Wired, Compressed, Cached Files and Swap Used at each stage. Compare the local LLM process footprint with the Memory column. Wait for both apps to refresh before comparing; a new worker process appears after reopening the menu. A model can reserve or cache memory without using it all immediately.
 
@@ -130,4 +139,3 @@ Compare the menu and Activity Monitor → Memory with the model unloaded, loaded
 - The preview build is ad-hoc signed for native execution when built by py2app, but **not Apple Developer ID signed or notarized**.
 
 © MemStat contributors. See repository history and GitHub Issues for changes and support.
-
