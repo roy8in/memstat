@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     name: Build and check arm64 app
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - name: Check out source

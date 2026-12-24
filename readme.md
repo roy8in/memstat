@@ -130,7 +130,7 @@ Compare the menu and Activity Monitor → Memory with the model unloaded, loaded
 ## 8. Technical details and limitations
 
 - Implementation: Python, rumps, PyObjC/AppKit, psutil, py2app.
-- Supported architecture for this build: **Apple Silicon (`arm64`) only**. Tested by CI on the macOS 15 Apple Silicon runner; other macOS versions require real-device validation.
+- Supported architecture for this build: **Apple Silicon (`arm64`) only**. CI targets macOS 15 for unit tests and macOS 26 for release builds; other macOS versions require real-device validation.
 - The memory-percentage metric is estimated Memory Used divided by installed physical memory. Memory Used = non-purgeable anonymous pages + wired pages (plus reserved RAM if reported) + pages physically occupied by the compressor. All page counts are converted using the OS page size. Cached memory and swap are not added to Memory Used.
 - Native counters are read together with `host_statistics64(HOST_VM_INFO64)`; process footprints come from `proc_pid_rusage(RUSAGE_INFO_V0)`. No separate GPU memory amount is added to unified RAM. If the native VM query fails, MemStat displays unavailable rather than falling back to active + wired.
 - This is an Activity Monitor-style estimate, not a guaranteed byte-for-byte match. The optional `hw.memsize_usable` sysctl may be unavailable and is used only to estimate reserved RAM. Available is the complement of the estimated used memory, not a direct memory-pressure metric.
