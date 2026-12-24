@@ -1,0 +1,45 @@
+name: Publish verified MemStat 1.3 beta
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-verified.yml]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.repository == 'roy8in/memstat' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify identical source to tested macOS build
+        run: |
+          git diff --exit-code 53afa83b4f438af90deee6e92118ceb35134d7af HEAD -- . ':!.github/workflows' ':!readme.md'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MemStat-AppleSilicon
+          run-id: 51647122110
+          github-token: ${{ github.token }}
+      - name: Check pinned ZIP and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=9e605025d6ab3f954ee7cb34a06f47e379c772fd65ed7386378cfdadcd939a57
+          file=MemStat-AppleSilicon.zip
+          tag=v1.3.0-beta.1
+          echo "$sha  $file" | sha256sum --check
+          sha256sum "$file" > "$file.sha256"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+            gh release create "$tag" "$file" "$file.sha256" --prerelease --title "MemStat $tag (Apple Silicon)" --notes "In-app updates via GitHub Releases. Install MemStat-AppleSilicon.zip once per Mac. Use Check for Updates… for future releases. Ad-hoc signed, not Apple notarized. See README for first launch and recovery. Physical device testing pending."
+          fi
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name=="MemStat-AppleSilicon.zip") | .digest')
+          test "$digest" = "sha256:$sha"
+          gh release view "$tag" --json url,isDraft,assets
